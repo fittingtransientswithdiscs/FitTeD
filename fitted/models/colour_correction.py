@@ -16,8 +16,9 @@ or fixed combinations of these.  This module provides:
     in r_g units.  Either argument may be ignored by a prescription
     that does not need it.
 
-  * Built-in concrete prescriptions: ``Done2012``, ``ShimuraTakahara1995``,
-    ``Constant``, ``Unity``, ``RadialPiecewise``, ``RadialSmoothPlunge``.
+  * Built-in concrete prescriptions: ``Done2012``, ``HubenyChiang``,
+    ``ShimuraTakahara1995``, ``Constant``, ``Unity``,
+    ``RadialPiecewise``, ``RadialSmoothPlunge``.
 
   * A ``REGISTRY`` dict mapping short string names to these classes for
     convenient string-based selection.
@@ -56,6 +57,9 @@ References
 * Done, Davis, Jin, Blaes & Ward (2012), MNRAS 420, 1848 — three-segment
   fit f_col(T).  This is the FitTeD default.
 * Shimura & Takahara (1995), ApJ 445, 780 — the original log-T form.
+* Hubeny, Blaes, Krolik & Agol (2001); Chiang (2002) — logistic
+  ``f_col(T)`` used by the historical kerrSED implementation.  This is
+  not the Davis & Hubeny (2005) TLUSTY atmosphere tables.
 * Davis & Hubeny (2005); Davis et al. (2006) — TLUSTY-based atmosphere
   models.  Stub provided as ``Davis2005`` (parameters needed at
   construction time, not fully implemented in this module).
@@ -68,9 +72,11 @@ import inspect
 
 import numpy as np
 
+from ..constants import keV_to_Hz, kelvin_to_keV
+
 __all__ = [
     "ColourCorrection",
-    "Done2012", "ShimuraTakahara1995",
+    "Done2012", "HubenyChiang", "ShimuraTakahara1995",
     "Constant", "Unity",
     "RadialPiecewise", "RadialPowerLawPlunge", "RadialSmoothPlunge",
     "REGISTRY", "resolve",
@@ -120,6 +126,34 @@ class Done2012(ColourCorrection):
         f[i_mid]  = (T[i_mid] / 3e4)**0.8333598980732597
         f[i_high] = (11598.0 * 72000.0 / T[i_high])**(1.0 / 9.0)
         return f
+
+
+class HubenyChiang(ColourCorrection):
+    """Hubeny/Chiang (2001/2002) logistic ``f_col(T)``.
+
+    Historical kerrSED implementation, with temperature in Kelvin:
+
+        ν_p = 2.82 T / h
+        f_col = f_∞ − (f_∞ − 1)(1 + e^{−ν_b/Δν}) / (1 + e^{(ν_p − ν_b)/Δν})
+
+    using f_∞ = 2.3 and ν_b = Δν = 5×10¹⁵ Hz. This is a
+    phenomenological fit to Hubeny/Chiang atmosphere calculations, not
+    the Davis & Hubeny (2005) TLUSTY tables.
+    """
+
+    f_inf = 2.3
+    nu_b = 5e15
+    delta_nu = 5e15
+    wien = 2.82
+
+    def __call__(self, T, r):
+        T = np.asarray(T, dtype=float)
+        nu_p = self.wien * (T * kelvin_to_keV) * keV_to_Hz
+        return self.f_inf - (
+            (self.f_inf - 1.0)
+            * (1.0 + np.exp(-self.nu_b / self.delta_nu))
+            / (1.0 + np.exp((nu_p - self.nu_b) / self.delta_nu))
+        )
 
 
 class ShimuraTakahara1995(ColourCorrection):
@@ -285,6 +319,9 @@ class RadialSmoothPlunge(ColourCorrection):
 REGISTRY: dict = {
     'done2012': Done2012,
     'done': Done2012,
+    'hubeny': HubenyChiang,
+    'hubeny_chiang': HubenyChiang,
+    'chiang_hubeny': HubenyChiang,
     'shimura_takahara': ShimuraTakahara1995,
     'st1995': ShimuraTakahara1995,
     'shimura': ShimuraTakahara1995,
