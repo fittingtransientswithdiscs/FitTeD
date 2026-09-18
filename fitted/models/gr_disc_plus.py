@@ -36,16 +36,20 @@ class GR_disc_plus(Model_base):
               rest_frame=True, source_redshift=None,
               decay=True, decay_type='pl',
               rise=False, rise_type='gauss',
-              default_N=3000,
-              use_iv_approximation=False,
+              default_N=None,
+              use_iv_approximation=True,
               iv_approximation_accuracy='medium',
-              radial_grid_spacing='linear',
+              radial_grid_spacing='geometric',
               use_dynamic_grid=False,
               delta_r_in=None,
               N_per_time_min=300,
               N_per_time_max=3000,
               weight_by_band=False,
-              band_weights=None):
+              band_weights=None,
+              fit_log_m_disc=True,
+              fit_log_r0=True,
+              fit_cos_incl=True,
+              fit_log_tvi=True):
 
         """
             The GR_disc_plus model. See paper for details of the physics.
@@ -64,14 +68,20 @@ class GR_disc_plus(Model_base):
                 rise -- boolean, True = include a rise component, False = no rise component.
                 rise_type -- only 'gauss' currently supported, a gaussian rise.
 
-            Inputs (optimization, ported from GR_disc):
-                default_N -- int. Default radial grid size for temperature calculations (default: 3000).
-                use_iv_approximation -- boolean. Use custom iv() approximation for speedup (default: False).
+            Inputs (optimization; same defaults as GR_disc):
+                default_N -- int or None. Radial grid size for temperature calculations.
+                    When None (default), resolves to 1000 for geometric spacing and 3000
+                    for linear.  Geometric N=1000 is ~3.6x faster and ~3x more accurate
+                    than linear N=3000 on a typical TDE light curve.
+                use_iv_approximation -- boolean. Use custom iv() approximation for speedup (default: True).
+                    Requires numba for the full speedup; falls back to numpy, and ultimately
+                    scipy, without it.
                 iv_approximation_accuracy -- str. Accuracy level: 'low', 'medium', or 'high' (default: 'medium').
-                radial_grid_spacing -- str. 'linear' (default) or 'geometric'. Geometric concentrates
+                radial_grid_spacing -- str. 'geometric' (default) or 'linear'. Geometric concentrates
                     points near ISCO where the Stretched-Mummery temperature gradient is steepest;
                     `numerical_disc_model` interpolates with np.interp so it accepts non-uniform grids
-                    transparently.
+                    transparently. Pass linear + default_N=3000 + use_iv_approximation=False
+                    to recover the pre-2.0 plus configuration.
                 use_dynamic_grid -- bool. Per-time r grids sized to that time's r_max (default: False).
                 delta_r_in -- float or None. Inner-edge resolution (rg) for geometric+dynamic grids.
                 N_per_time_min -- int. Minimum N for per-time dynamic grids (default: 300).
@@ -85,6 +95,24 @@ class GR_disc_plus(Model_base):
                     Dict mapping band name to weight (e.g. {'Swift XRT': 2.0, 'g.ztf': 1.5}). The band's
                     contribution is multiplied by this weight before being summed into the likelihood.
                     Applied after `weight_by_band` normalization. Bands not present default to weight 1.0.
+                fit_log_m_disc -- bool. Fit for log10(disc mass) instead of linear disc mass (default: True).
+                    When False: the 3rd key parameter is m_disc (solar masses), with bounds (1e-3, inf).
+                    When True: the 3rd key parameter is log_m_disc = log10(m_disc), with bounds (-3, inf).
+                    Internally, the model converts to linear m_disc = 10**log_m_disc for all physics calculations.
+                fit_log_r0 -- bool. Fit for log10(r0) instead of linear r0 (default: True).
+                    When False: the 4th key parameter is r0 (gravitational radii), with bounds (1, 10000).
+                    When True: the 4th key parameter is log_r0 = log10(r0), with bounds (0, 4).
+                    Internally, the model converts to linear r0 = 10**log_r0 for all physics calculations.
+                fit_cos_incl -- bool. Fit for cos(inclination) instead of linear inclination (default: True).
+                    When False: the 7th key parameter is incl (degrees), with bounds (0, 89).
+                    When True: the 7th key parameter is cos_incl = cos(incl_degrees), with bounds
+                    (cos(89°), cos(0°)) ≈ (0.017, 1.0). Internally converted to incl in degrees.
+                fit_log_tvi -- bool. Fit for log10(tvi) instead of linear tvi (default: True).
+                    When False: the 5th key parameter is tvi (days), with bounds (1, 1000).
+                    When True: the 5th key parameter is log_tvi = log10(tvi), with bounds (0, 3).
+                    Internally, the model converts to linear tvi = 10**log_tvi for all physics calculations.
+                    Physics methods (model_SED, get_Temperature, ...) always take linear values.
+                    Use pack_parameters() to build a sampler vector from physical quantities.
         """
         if data is None:
             data = Data_Set(manyTDE_name=None, manyTDE_bands=None, 
@@ -109,6 +137,10 @@ class GR_disc_plus(Model_base):
         self.switch_colour_correction(colour_correction)
         
         self.data=data
+        self.fit_log_m_disc = bool(fit_log_m_disc)
+        self.fit_log_r0 = bool(fit_log_r0)
+        self.fit_cos_incl = bool(fit_cos_incl)
+        self.fit_log_tvi = bool(fit_log_tvi)
         
         self.default_bounds = {"log_mh"    : (0, 10),          # Note that this is in default units of log_10 Solar masses
                                "a_bh"      : (-0.999, +0.999), # Dimensionless
@@ -127,6 +159,39 @@ class GR_disc_plus(Model_base):
                                }
 
         self.default_key_pars = ["log_mh", "a_bh", "m_disc", "r0", "tvi", "t0", "incl"]
+
+        # Optional: fit disc mass in log10-space (log_m_disc) instead of linear m_disc.
+        # Internally, all physics uses linear m_disc; conversion happens in log_likelihood()
+        # and in convert_parameters() for chain-sampling utilities.
+        if self.fit_log_m_disc:
+            m_lo, m_hi = self.default_bounds.get("m_disc", (1e-3, np.inf))
+            self.default_bounds = dict(self.default_bounds)
+            self.default_bounds.pop("m_disc", None)
+            self.default_bounds["log_m_disc"] = (np.log10(m_lo), np.log10(m_hi) if np.isfinite(m_hi) else np.inf)
+            self.default_key_pars = ["log_m_disc" if p == "m_disc" else p for p in self.default_key_pars]
+
+        if self.fit_log_r0:
+            r0_lo, r0_hi = self.default_bounds.get("r0", (1, 10000))
+            self.default_bounds = dict(self.default_bounds)
+            self.default_bounds.pop("r0", None)
+            self.default_bounds["log_r0"] = (np.log10(r0_lo), np.log10(r0_hi) if np.isfinite(r0_hi) else np.inf)
+            self.default_key_pars = ["log_r0" if p == "r0" else p for p in self.default_key_pars]
+
+        if self.fit_cos_incl:
+            incl_lo, incl_hi = self.default_bounds.get("incl", (0, 89))
+            self.default_bounds = dict(self.default_bounds)
+            self.default_bounds.pop("incl", None)
+            cos_incl_hi = np.cos(incl_lo * np.pi / 180)
+            cos_incl_lo = np.cos(incl_hi * np.pi / 180)
+            self.default_bounds["cos_incl"] = (cos_incl_lo, cos_incl_hi)
+            self.default_key_pars = ["cos_incl" if p == "incl" else p for p in self.default_key_pars]
+
+        if self.fit_log_tvi:
+            tvi_lo, tvi_hi = self.default_bounds.get("tvi", (1, 1000))
+            self.default_bounds = dict(self.default_bounds)
+            self.default_bounds.pop("tvi", None)
+            self.default_bounds["log_tvi"] = (np.log10(tvi_lo), np.log10(tvi_hi) if np.isfinite(tvi_hi) else np.inf)
+            self.default_key_pars = ["log_tvi" if p == "tvi" else p for p in self.default_key_pars]
 
         self.decay_model = self.decay_model_no_decay
         if decay:
@@ -177,6 +242,9 @@ class GR_disc_plus(Model_base):
             raise ValueError("radial_grid_spacing must be 'linear' or 'geometric'")
         self.radial_grid_spacing = radial_grid_spacing
 
+        # default_N is resolved from the spacing when not given explicitly.
+        if default_N is None:
+            default_N = 1000 if radial_grid_spacing == 'geometric' else 3000
         if radial_grid_spacing == 'linear' and default_N < 1000:
             raise ValueError("default_N must be >= 1000 for linear spacing (accuracy)")
         if default_N < 100:
@@ -241,7 +309,68 @@ class GR_disc_plus(Model_base):
             return None
         dataPickle = file.read()
         file.close()
-        self.__dict__ = pickle.loads(dataPickle) 
+        self.__dict__ = pickle.loads(dataPickle)
+        # Pickles from before the log/cos sampling flags used linear parameters.
+        if not hasattr(self, 'fit_log_m_disc'):
+            self.fit_log_m_disc = False
+        if not hasattr(self, 'fit_log_r0'):
+            self.fit_log_r0 = False
+        if not hasattr(self, 'fit_cos_incl'):
+            self.fit_cos_incl = False
+        if not hasattr(self, 'fit_log_tvi'):
+            self.fit_log_tvi = False
+
+    def what_pars(self):
+        '''Print the key parameters this instance samples, in order.
+
+            The physical content is always the same seven quantities, but the
+            variable that is actually sampled depends on the fit_log_* / fit_cos_incl
+            flags.  This prints what log_likelihood(), best_fit() and run_chain()
+            will expect, so it never disagrees with default_key_pars.
+        '''
+        meaning = {
+            "log_mh":     "the logarithm of the black hole mass in units of solar masses.",
+            "a_bh":       "the black hole spin (dimensionless -0.999 < a_bh < 0.999).",
+            "m_disc":     "the disc mass in solar masses.",
+            "log_m_disc": "log10 of the disc mass in solar masses.",
+            "r0":         "the radial location of the initial disc density spike (gravitational radii).",
+            "log_r0":     "log10 of the initial disc radius (gravitational radii).",
+            "tvi":        "the viscous timescale in days.",
+            "log_tvi":    "log10 of the viscous timescale in days.",
+            "t0":         "time before first observation that the disc formed (days).",
+            "incl":       "the inclination angle between the disc-plane and observer (degrees).",
+            "cos_incl":   "the cosine of the disc-observer inclination angle.",
+        }
+        early_meaning = {
+            "log_L":   "log10 of the peak luminosity of the non-disc component (erg/s at 6e14 Hz).",
+            "t_fb":    "the fall-back timescale of the non-disc component (days).",
+            "t_decay": "the exponential decay timescale of the non-disc component (days).",
+            "p":       "the power-law decay index of the non-disc component.",
+            "log_T":   "log10 of the temperature of the non-disc component (kelvin).",
+            "t_peak":  "the time of peak of the non-disc component (days).",
+            "sigma":   "the Gaussian rise timescale of the non-disc component (days).",
+        }
+        print()
+        print('You are using the GR_disc_plus model class.')
+        print('This model samples %d key parameters and %d early-time parameters,'
+              % (len(self.default_key_pars), len(self.default_early_pars)))
+        print('in this order:')
+        print()
+        for i, name in enumerate(self.default_key_pars):
+            print('  [%2d] %-11s = %s' % (i, name, meaning.get(name, '')))
+        for j, name in enumerate(self.default_early_pars):
+            print('  [%2d] %-11s = %s' % (len(self.default_key_pars) + j, name,
+                                          early_meaning.get(name, '')))
+        print()
+        transformed = [n for n in self.default_key_pars
+                       if n in ("log_m_disc", "log_r0", "log_tvi", "cos_incl")]
+        if transformed:
+            print('Note: %s %s sampled in a transformed space.'
+                  % (', '.join(transformed), 'is' if len(transformed) == 1 else 'are'))
+            print('Build a parameter vector with model.pack_parameters(...), which takes')
+            print('physical values (m_disc in Msun, r0 in rg, tvi in days, incl in degrees)')
+            print('and returns the vector in the order above.')
+            print()
 
     ######################################
     ## Physics
@@ -1023,6 +1152,207 @@ class GR_disc_plus(Model_base):
         Mdot_edd = L_edd/(eta * c**2.0)
         return r, Mdot/Mdot_edd
 
+    def convert_parameters(self, pars, param_names=None):
+        """
+        Convert a parameter vector from chain/user format to model-evaluation format.
+
+        This exists to support sampling from MCMC chains that may have been fit with either
+        `m_disc` (linear) or `log_m_disc` (log10) as the disc-mass parameter, and/or
+        `r0` (linear) or `log_r0` (log10) as the initial radius parameter, and/or
+        `tvi` (linear) or `log_tvi` (log10) as the viscous timescale parameter, and/or
+        `incl` (linear) or `cos_incl` (cosine) as the inclination parameter.
+
+        Parameters
+        ----------
+        pars : array-like
+            Parameter array.
+        param_names : list[str] or None
+            Names corresponding to `pars`. If provided and contains 'log_m_disc', 'log_r0', 'log_tvi', or 'cos_incl',
+            we convert those entries to linear. If not provided, we fall back to model flags
+            and assume standard parameter positions (m_disc at index 2, r0 at index 3, tvi at index 4, incl at index 6).
+
+        Returns
+        -------
+        np.ndarray
+            Copy of `pars` with transformed parameters converted to linear (m_disc in solar masses, r0 in gravitational radii, tvi in days, incl in degrees).
+        """
+        pars = np.asarray(pars, dtype=float)
+        pars_converted = pars.copy()
+
+        needs_m_conversion = False
+        m_idx = 2
+
+        if param_names is not None:
+            try:
+                if "log_m_disc" in param_names:
+                    needs_m_conversion = True
+                    m_idx = param_names.index("log_m_disc")
+                elif "m_disc" in param_names:
+                    needs_m_conversion = False
+                    m_idx = param_names.index("m_disc")
+                else:
+                    needs_m_conversion = bool(getattr(self, "fit_log_m_disc", False))
+                    m_idx = 2
+            except Exception:
+                needs_m_conversion = bool(getattr(self, "fit_log_m_disc", False))
+                m_idx = 2
+        else:
+            needs_m_conversion = bool(getattr(self, "fit_log_m_disc", False))
+            m_idx = 2
+
+        if needs_m_conversion and m_idx < len(pars_converted):
+            pars_converted[m_idx] = 10**pars_converted[m_idx]
+
+        needs_r0_conversion = False
+        r0_idx = 3
+
+        if param_names is not None:
+            try:
+                if "log_r0" in param_names:
+                    needs_r0_conversion = True
+                    r0_idx = param_names.index("log_r0")
+                elif "r0" in param_names:
+                    needs_r0_conversion = False
+                    r0_idx = param_names.index("r0")
+                else:
+                    needs_r0_conversion = bool(getattr(self, "fit_log_r0", False))
+                    r0_idx = 3
+            except Exception:
+                needs_r0_conversion = bool(getattr(self, "fit_log_r0", False))
+                r0_idx = 3
+        else:
+            needs_r0_conversion = bool(getattr(self, "fit_log_r0", False))
+            r0_idx = 3
+
+        if needs_r0_conversion and r0_idx < len(pars_converted):
+            pars_converted[r0_idx] = 10**pars_converted[r0_idx]
+
+        needs_incl_conversion = False
+        incl_idx = 6
+
+        if param_names is not None:
+            try:
+                if "cos_incl" in param_names:
+                    needs_incl_conversion = True
+                    incl_idx = param_names.index("cos_incl")
+                elif "incl" in param_names:
+                    needs_incl_conversion = False
+                    incl_idx = param_names.index("incl")
+                else:
+                    needs_incl_conversion = bool(getattr(self, "fit_cos_incl", False))
+                    incl_idx = 6
+            except Exception:
+                needs_incl_conversion = bool(getattr(self, "fit_cos_incl", False))
+                incl_idx = 6
+        else:
+            needs_incl_conversion = bool(getattr(self, "fit_cos_incl", False))
+            incl_idx = 6
+
+        if needs_incl_conversion and incl_idx < len(pars_converted):
+            pars_converted[incl_idx] = np.arccos(pars_converted[incl_idx]) * 180 / np.pi
+
+        needs_tvi_conversion = False
+        tvi_idx = 4
+
+        if param_names is not None:
+            try:
+                if "log_tvi" in param_names:
+                    needs_tvi_conversion = True
+                    tvi_idx = param_names.index("log_tvi")
+                elif "tvi" in param_names:
+                    needs_tvi_conversion = False
+                    tvi_idx = param_names.index("tvi")
+                else:
+                    needs_tvi_conversion = bool(getattr(self, "fit_log_tvi", False))
+                    tvi_idx = 4
+            except Exception:
+                needs_tvi_conversion = bool(getattr(self, "fit_log_tvi", False))
+                tvi_idx = 4
+        else:
+            needs_tvi_conversion = bool(getattr(self, "fit_log_tvi", False))
+            tvi_idx = 4
+
+        if needs_tvi_conversion and tvi_idx < len(pars_converted):
+            pars_converted[tvi_idx] = 10**pars_converted[tvi_idx]
+
+        return pars_converted
+
+
+    def pack_parameters(self, log_mh=None, a_bh=None, m_disc=None, r0=None,
+                        tvi=None, t0=None, incl=None, **early):
+        """
+        Build a parameter vector in *this model's* sampling space from physical values.
+
+        This is the inverse of `convert_parameters`.  You give it physical
+        quantities -- disc mass in solar masses, radius in gravitational radii,
+        viscous time in days, inclination in degrees -- and it returns the vector
+        that `log_likelihood`, `best_fit` and `run_chain` actually expect, in the
+        order given by `default_key_pars + default_early_pars`.
+
+        With the v2.0 defaults the model samples `log_m_disc`, `log_r0`,
+        `log_tvi` and `cos_incl`.  Build the vector with this method so it is
+        right whatever the flags say.
+
+        Parameters
+        ----------
+        log_mh : float
+            log10 of the black hole mass in solar masses.
+        a_bh : float
+            Dimensionless black hole spin, -0.999 < a_bh < 0.999.
+        m_disc : float
+            Disc mass in solar masses (linear, *not* log).
+        r0 : float
+            Initial disc radius in gravitational radii (linear).
+        tvi : float
+            Viscous timescale in days (linear).
+        t0 : float
+            Time before the first observation that the disc formed, in days.
+        incl : float
+            Disc-observer inclination in degrees (linear, *not* cosine).
+        **early
+            Early-time parameters by name, e.g. ``log_L=43.3, t_fb=67.0``.
+            The names required are in `default_early_pars`.
+
+        Returns
+        -------
+        np.ndarray
+            Parameter vector ordered as `default_key_pars + default_early_pars`.
+        """
+        physical = {"log_mh": log_mh, "a_bh": a_bh, "m_disc": m_disc,
+                    "r0": r0, "tvi": tvi, "t0": t0, "incl": incl}
+
+        transform = {
+            "log_m_disc": ("m_disc", np.log10),
+            "log_r0":     ("r0",     np.log10),
+            "log_tvi":    ("tvi",    np.log10),
+            "cos_incl":   ("incl",   lambda x: np.cos(np.deg2rad(x))),
+        }
+
+        vector = []
+        for name in self.default_key_pars:
+            source, f = transform.get(name, (name, None))
+            value = physical[source]
+            if value is None:
+                raise ValueError(
+                    "pack_parameters: '%s' is required (this model samples '%s')."
+                    % (source, name))
+            vector.append(float(f(value)) if f is not None else float(value))
+
+        missing = [n for n in self.default_early_pars if n not in early]
+        if missing:
+            raise ValueError(
+                "pack_parameters: missing early-time parameter(s) %s. "
+                "This model needs %s." % (missing, self.default_early_pars))
+        unexpected = [n for n in early if n not in self.default_early_pars]
+        if unexpected:
+            raise ValueError(
+                "pack_parameters: unexpected parameter(s) %s. "
+                "This model's early-time parameters are %s."
+                % (unexpected, self.default_early_pars))
+
+        vector += [float(early[n]) for n in self.default_early_pars]
+        return np.array(vector)
+
 
     def log_likelihood(self, pars):
         '''
@@ -1053,8 +1383,12 @@ class GR_disc_plus(Model_base):
                 if len(pars) != 9:
                     raise ValueError("Expected %d parameters, but got %d." % ((9, len(pars)) ))
 
-        # Get the parameters
-        log_mh, a_bh, m_disc, r0, tvi, t0, incl = pars[:7]
+        # Get the parameters (sampled space → linear physics values)
+        log_mh, a_bh, m_disc_or_log, r0_or_log, tvi_or_log, t0, incl_or_cos = pars[:7]
+        m_disc = (10**m_disc_or_log) if getattr(self, "fit_log_m_disc", False) else m_disc_or_log
+        r0 = (10**r0_or_log) if getattr(self, "fit_log_r0", False) else r0_or_log
+        tvi = (10**tvi_or_log) if getattr(self, "fit_log_tvi", False) else tvi_or_log
+        incl = (np.arccos(incl_or_cos) * 180 / np.pi) if getattr(self, "fit_cos_incl", False) else incl_or_cos
         if not self.rise:
             if self.decay:
                 if self.decay_type=='exp':
